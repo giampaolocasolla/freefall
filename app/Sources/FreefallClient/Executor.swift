@@ -825,8 +825,11 @@ public final class Executor {
     func backgroundAXType(_ text: String, focusedField: AXTextField?, lastFocusedField: AXTextField?,
                           planned: [OSEvent], onRefocus: () -> Void = {}) -> ExecOutcome? {
         guard !text.isEmpty, let field = focusedField ?? lastFocusedField else { return nil }
-        if let out = axType(text, field: field, planned: planned) { return out }
-        guard !field.isFocused(), field.focus() else { return nil }
+        let out = axType(text, field: field, planned: planned)
+        if let out, !(focusedField == nil && out.error == "stale_target" && !field.isFocused()) {
+            return out
+        }
+        guard !field.isFocused(), field.focus() else { return out }
         onRefocus()
         return axType(text, field: field, planned: planned)
     }
@@ -1466,15 +1469,22 @@ public final class Executor {
             }
             let insertion = String.Index(before.utf16.index(before.utf16.startIndex, offsetBy: range.location),
                                          within: before)
-            guard let insertion,
-                  field.isFocused(),
-                  field.readValue()?.utf16.elementsEqual(before.utf16) == true,
-                  field.readRange() == range else {
+            guard let insertion else {
                 return ExecOutcome(ok: false, error: "stale_target", via: "none")
             }
             var expected = before
             expected.insert(contentsOf: text, at: insertion)
             let caret = NSRange(location: range.location + text.utf16.count, length: 0)
+            guard caret.location <= expected.utf16.count,
+                  String.Index(expected.utf16.index(expected.utf16.startIndex, offsetBy: caret.location),
+                               within: expected) != nil else {
+                return ExecOutcome(ok: false, error: "stale_target", via: "none")
+            }
+            guard field.isFocused(),
+                  field.readRange() == range,
+                  field.readValue()?.utf16.elementsEqual(before.utf16) == true else {
+                return ExecOutcome(ok: false, error: "stale_target", via: "none")
+            }
             let posted = clock.now()
             func unverified() -> ExecOutcome {
                 var obs = field.summary()
@@ -1499,22 +1509,35 @@ public final class Executor {
         // their empty-block sentinel; drop it so we do not prepend a stray
         // leading newline/space before the dictated text.
         let nextValue = (before == "\n" || before == "\r\n") && !text.hasPrefix("\n") ? text : before + text
-        if field.isSettable(kAXValueAttribute), field.set(kAXValueAttribute, nextValue) {
-            switch waitForAXInsertVerification(text, before: before, field: field, requireCountIncrease: true) {
-            case .verified(let after):
-                var obs = field.summary()
-                obs["value"] = String(after.prefix(200))
-                return ExecOutcome(ok: true, via: "ax-value", postedAt: clock.now(), observed: obs, planned: planned)
-            case .unverified:
-                return ExecOutcome(ok: false, error: "type_unverified", via: "ax-value", postedAt: clock.now(),
-                                   observed: field.summary(), planned: planned)
-            case .changed(let after):
-                var obs = field.summary()
-                obs["value"] = String(after.prefix(200))
-                return ExecOutcome(ok: false, error: "type_unverified", via: "ax-value", postedAt: clock.now(),
-                                   observed: obs, planned: planned)
-            case .unchanged:
-                return nil
+        if field.isSettable(kAXValueAttribute) {
+            let posted = clock.now()
+            if field.set(kAXValueAttribute, nextValue) {
+                switch waitForAXInsertVerification(text, before: before, field: field, requireCountIncrease: true) {
+                case .verified(let after):
+                    var obs = field.summary()
+                    obs["value"] = String(after.prefix(200))
+                    let endCaret = NSRange(location: after.utf16.count, length: 0)
+                    if beforeRange != nil, let afterRange = field.readRange(), afterRange != endCaret {
+                        guard field.setRange(endCaret),
+                              waitForAXValue(field, matching: {
+                                  $0.utf16.elementsEqual(after.utf16) && field.readRange() == endCaret
+                              }) != nil else {
+                            return ExecOutcome(ok: false, error: "type_unverified", via: "ax-value",
+                                               postedAt: posted, observed: obs, planned: planned)
+                        }
+                    }
+                    return ExecOutcome(ok: true, via: "ax-value", postedAt: posted, observed: obs, planned: planned)
+                case .unverified:
+                    return ExecOutcome(ok: false, error: "type_unverified", via: "ax-value", postedAt: posted,
+                                       observed: field.summary(), planned: planned)
+                case .changed(let after):
+                    var obs = field.summary()
+                    obs["value"] = String(after.prefix(200))
+                    return ExecOutcome(ok: false, error: "type_unverified", via: "ax-value", postedAt: posted,
+                                       observed: obs, planned: planned)
+                case .unchanged:
+                    return nil
+                }
             }
         }
         return nil

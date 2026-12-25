@@ -2449,9 +2449,7 @@ import Testing
                 #expect(out?.via == "ax-value")
                 #expect(fixture.value.utf16.elementsEqual(expected.utf16))
                 #expect(out?.observed["value"] == String(expected.prefix(200)))
-                if offset != draft.utf16.count {
-                    #expect(fixture.range == NSRange(location: offset + text.utf16.count, length: 0))
-                }
+                #expect(fixture.range == NSRange(location: offset + text.utf16.count, length: 0))
             }
         }
     }
@@ -2539,6 +2537,98 @@ import Testing
             #expect(empty.value == "hi" && emptyOut?.observed["value"] == "hi")
             #expect(empty.sets.count == 1 && empty.sets[0].0 == kAXValueAttribute && empty.sets[0].1 == "hi")
         }
+    }
+
+    @Test func axTypeRestoresEndCaretBetweenConsecutiveWholeValueAppends() {
+        let ex = Executor(mode: .background, poster: RecordingPoster())
+        ex.axTypeSettleTimeout = 0.02
+        ex.axTypeSleep = { _ in }
+
+        let fixture = AXSelectionFixture("ab", range: NSRange(location: 2, length: 0))
+        fixture.settable = [kAXValueAttribute]
+
+        let first = ex.axType("X", field: fixture.field, planned: [])
+        #expect(first?.ok == true && first?.via == "ax-value")
+        #expect(fixture.value == "abX")
+        #expect(fixture.range == NSRange(location: 3, length: 0))
+
+        let second = ex.axType("Y", field: fixture.field, planned: [])
+        #expect(second?.ok == true && second?.via == "ax-value")
+        #expect(fixture.value == "abXY")
+        #expect(fixture.range == NSRange(location: 4, length: 0))
+    }
+
+    @Test func axTypeRejectsCaretSplittingGraphemeAfterSplice() {
+        let ex = Executor(mode: .background, poster: RecordingPoster())
+        ex.axTypeSettleTimeout = 0.02
+        ex.axTypeSleep = { _ in }
+
+        let fixture = AXSelectionFixture("a\nb", range: NSRange(location: 1, length: 0))
+        fixture.settable = [kAXValueAttribute]
+        let out = ex.axType("\r", field: fixture.field, planned: [])
+        #expect(out?.ok == false && out?.error == "stale_target" && out?.via == "none")
+        #expect(fixture.value == "a\nb")
+        #expect(fixture.sets.isEmpty)
+    }
+
+    @Test func backgroundAXTypeRefocusesUnfocusedInteriorCaretAndFailsClosed() {
+        let ex = Executor(mode: .background, poster: RecordingPoster())
+        ex.axTypeSettleTimeout = 0.02
+        ex.axTypeSleep = { _ in }
+
+        final class InteriorField {
+            var value = "ab"
+            var range: NSRange? = NSRange(location: 1, length: 0)
+            var focused = false
+            var focusCalls = 0
+            var focusSucceeds = true
+            var refocuses = 0
+            var sets: [(String, String)] = []
+
+            var field: Executor.AXTextField {
+                Executor.AXTextField(
+                    readValue: { self.value },
+                    isSettable: { $0 == kAXValueAttribute },
+                    set: { attr, text in
+                        self.sets.append((attr, text))
+                        guard attr == kAXValueAttribute else { return true }
+                        self.value = text
+                        return true
+                    },
+                    readRange: { self.range },
+                    setRange: { range in
+                        self.range = range
+                        return true
+                    },
+                    isFocused: { self.focused },
+                    focus: {
+                        self.focusCalls += 1
+                        guard self.focusSucceeds else { return false }
+                        self.focused = true
+                        return true
+                    }
+                )
+            }
+        }
+
+        let success = InteriorField()
+        let out = ex.backgroundAXType("X", focusedField: nil, lastFocusedField: success.field,
+                                      planned: [], onRefocus: { success.refocuses += 1 })
+        #expect(out?.ok == true && out?.via == "ax-value")
+        #expect(success.value == "aXb")
+        #expect(success.range == NSRange(location: 2, length: 0))
+        #expect(success.focusCalls == 1 && success.refocuses == 1)
+        #expect(success.sets.count == 1 && success.sets[0].0 == kAXValueAttribute)
+
+        let failed = InteriorField()
+        failed.focusSucceeds = false
+        let failedOut = ex.backgroundAXType("X", focusedField: nil, lastFocusedField: failed.field,
+                                            planned: [], onRefocus: { failed.refocuses += 1 })
+        #expect(failedOut != nil && failedOut?.ok == false)
+        #expect(failedOut?.error == "stale_target" && failedOut?.via == "none")
+        #expect(failed.value == "ab" && failed.range == NSRange(location: 1, length: 0))
+        #expect(failed.focusCalls == 1 && failed.refocuses == 0)
+        #expect(failed.sets.isEmpty)
     }
 
     @Test func didReplaceSameTextSelectionChecksExactCaretAndNormalization() {
