@@ -1408,7 +1408,7 @@ public final class Executor {
     func axType(_ text: String, app: AXNode, planned: [OSEvent]) -> ExecOutcome? {
         let candidates = [app.focused, lastFocused].compactMap { $0 }.filter { $0.isText && $0.pid == app.pid }
         guard let node = candidates.first else { return nil }
-        return axType(text, field: AXTextField(node), planned: planned)
+        return axType(text, field: AXTextField(node, app: app), planned: planned)
     }
 
     func axType(_ text: String, field: AXTextField, planned: [OSEvent]) -> ExecOutcome? {
@@ -1456,6 +1456,45 @@ public final class Executor {
         // appending `before + text` over a selection would corrupt the draft
         // instead of replacing the selected range (let key events handle it).
         guard (beforeRange?.length ?? 0) == 0 else { return nil }
+        // An interior caret (e.g. Chrome textarea) cannot be reproduced by
+        // appending to the whole value: splice at the caret and restore it.
+        if let range = beforeRange, range.location != before.utf16.count,
+           before != "\n", before != "\r\n" {
+            guard field.isSettable(kAXValueAttribute) else { return nil }
+            guard range.location >= 0, range.location <= before.utf16.count else {
+                return ExecOutcome(ok: false, error: "stale_target", via: "none")
+            }
+            let insertion = String.Index(before.utf16.index(before.utf16.startIndex, offsetBy: range.location),
+                                         within: before)
+            guard let insertion,
+                  field.isFocused(),
+                  field.readValue()?.utf16.elementsEqual(before.utf16) == true,
+                  field.readRange() == range else {
+                return ExecOutcome(ok: false, error: "stale_target", via: "none")
+            }
+            var expected = before
+            expected.insert(contentsOf: text, at: insertion)
+            let caret = NSRange(location: range.location + text.utf16.count, length: 0)
+            let posted = clock.now()
+            func unverified() -> ExecOutcome {
+                var obs = field.summary()
+                if let current = field.readValue() { obs["value"] = String(current.prefix(200)) }
+                return ExecOutcome(ok: false, error: "type_unverified", via: "ax-value", postedAt: posted,
+                                   observed: obs, planned: planned)
+            }
+            guard field.set(kAXValueAttribute, expected),
+                  waitForAXValue(field, matching: { $0.utf16.elementsEqual(expected.utf16) }) != nil,
+                  field.isFocused(),
+                  field.setRange(caret),
+                  waitForAXValue(field, matching: {
+                      $0.utf16.elementsEqual(expected.utf16) && field.readRange() == caret
+                  }) != nil else {
+                return unverified()
+            }
+            var observed = field.summary()
+            observed["value"] = String(expected.prefix(200))
+            return ExecOutcome(ok: true, via: "ax-value", postedAt: posted, observed: observed, planned: planned)
+        }
         // Empty Chromium/Electron `contenteditable` fields report `"\n"` as
         // their empty-block sentinel; drop it so we do not prepend a stray
         // leading newline/space before the dictated text.

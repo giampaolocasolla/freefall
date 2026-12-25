@@ -2426,6 +2426,121 @@ import Testing
         #expect(caret.sets[1].0 == kAXValueAttribute && caret.sets[1].1 == "100")
     }
 
+    @Test func axTypePreservesInteriorCaretWhenOnlyValueWorks() {
+        let ex = Executor(mode: .background, poster: RecordingPoster())
+        ex.axTypeSettleTimeout = 0.02
+        ex.axTypeSleep = { _ in }
+
+        let draft = "🦊 left right"
+        let text = "🍎 "
+        let offsets = [0, "🦊 left ".utf16.count, draft.utf16.count]
+        for silentSelection in [false, true] {
+            for offset in offsets {
+                let fixture = AXSelectionFixture(draft, range: NSRange(location: offset, length: 0))
+                if silentSelection {
+                    fixture.settable = [kAXSelectedTextAttribute, kAXValueAttribute]
+                    fixture.onSet = { _, _ in }  // kAXSelectedTextAttribute is a silent no-op
+                } else {
+                    fixture.settable = [kAXValueAttribute]
+                }
+                let expected = (draft as NSString).replacingCharacters(in: NSRange(location: offset, length: 0), with: text)
+                let out = ex.axType(text, field: fixture.field, planned: [])
+                #expect(out?.ok == true)
+                #expect(out?.via == "ax-value")
+                #expect(fixture.value.utf16.elementsEqual(expected.utf16))
+                #expect(out?.observed["value"] == String(expected.prefix(200)))
+                if offset != draft.utf16.count {
+                    #expect(fixture.range == NSRange(location: offset + text.utf16.count, length: 0))
+                }
+            }
+        }
+    }
+
+    @Test func axTypeRefusesInvalidOrMovedCaretAndUnverifiedWrites() {
+        let ex = Executor(mode: .background, poster: RecordingPoster())
+        ex.axTypeSettleTimeout = 0.02
+        ex.axTypeSleep = { _ in }
+
+        // A caret offset splitting a surrogate pair is rejected before any write.
+        let surrogate = AXSelectionFixture("🦊!", range: NSRange(location: 1, length: 0))
+        surrogate.settable = [kAXValueAttribute]
+        let surrogateOut = ex.axType("x", field: surrogate.field, planned: [])
+        #expect(surrogateOut?.ok == false && surrogateOut?.error == "stale_target" && surrogateOut?.via == "none")
+        #expect(surrogate.value == "🦊!" && surrogate.sets.isEmpty)
+
+        // NSNotFound is rejected before any write.
+        let missing = AXSelectionFixture("🦊!", range: NSRange(location: NSNotFound, length: 0))
+        missing.settable = [kAXValueAttribute]
+        let missingOut = ex.axType("x", field: missing.field, planned: [])
+        #expect(missingOut?.ok == false && missingOut?.error == "stale_target" && missingOut?.via == "none")
+        #expect(missing.value == "🦊!" && missing.sets.isEmpty)
+
+        // After a silent kAXSelectedTextAttribute no-op moves the caret, the
+        // interior whole-value write must not touch the field.
+        let moved = AXSelectionFixture("🦊!", range: NSRange(location: 2, length: 0))
+        moved.onSet = { fixture, _ in
+            fixture.range = NSRange(location: 0, length: 0)
+        }
+        let movedOut = ex.axType("x", field: moved.field, planned: [])
+        #expect(movedOut?.ok == false && movedOut?.error == "stale_target" && movedOut?.via == "none")
+        #expect(moved.value == "🦊!")
+        #expect(moved.sets.count == 1 && moved.sets[0].0 == kAXSelectedTextAttribute)
+
+        // An unfocused field is rejected before any whole-value write.
+        let unfocused = AXSelectionFixture("abc", range: NSRange(location: 1, length: 0))
+        unfocused.settable = [kAXValueAttribute]
+        unfocused.focused = false
+        let unfocusedOut = ex.axType("x", field: unfocused.field, planned: [])
+        #expect(unfocusedOut?.ok == false && unfocusedOut?.error == "stale_target" && unfocusedOut?.via == "none")
+        #expect(unfocused.value == "abc" && unfocused.sets.isEmpty)
+
+        // A value mutated between the initial read and interior write is rejected.
+        var reads = 0
+        var current = "abc"
+        var mutatedSets: [(String, String)] = []
+        let mutatedField = Executor.AXTextField(
+            readValue: {
+                reads += 1
+                if reads > 1 { current = "abd" }
+                return current
+            },
+            isSettable: { $0 == kAXValueAttribute },
+            set: { attr, text in mutatedSets.append((attr, text)); current = text; return true },
+            readRange: { NSRange(location: 1, length: 0) },
+            setRange: { _ in true }
+        )
+        let mutatedOut = ex.axType("x", field: mutatedField, planned: [])
+        #expect(mutatedOut?.ok == false && mutatedOut?.error == "stale_target" && mutatedOut?.via == "none")
+        #expect(mutatedSets.isEmpty && current == "abd")
+
+        // A whole-value write that cannot restore the caret fails closed and
+        // never retries or falls through to key events.
+        let frozen = AXSelectionFixture("abc", range: NSRange(location: 1, length: 0))
+        frozen.settable = [kAXValueAttribute]
+        frozen.setRangeSucceeds = false
+        let frozenOut = ex.axType("x", field: frozen.field, planned: [])
+        #expect(frozenOut?.ok == false && frozenOut?.error == "type_unverified" && frozenOut?.via == "ax-value")
+        #expect(frozen.value == "axbc" && frozenOut?.observed["value"] == "axbc")
+        #expect(frozen.sets.count == 1 && frozen.sets[0].0 == kAXValueAttribute && frozen.sets[0].1 == "axbc")
+
+        // When kAXValueAttribute is not settable, return nil so key events can fall back.
+        let notSettable = AXSelectionFixture("abc", range: NSRange(location: 1, length: 0))
+        notSettable.settable = [kAXSelectedTextAttribute]
+        notSettable.onSet = { _, _ in }
+        #expect(ex.axType("x", field: notSettable.field, planned: []) == nil)
+        #expect(notSettable.value == "abc" && notSettable.sets.count == 1)
+
+        // An empty contenteditable sentinel is still dropped instead of prepending text.
+        for sentinel in ["\n", "\r\n"] {
+            let empty = AXSelectionFixture(sentinel, range: NSRange(location: 0, length: 0))
+            empty.settable = [kAXValueAttribute]
+            let emptyOut = ex.axType("hi", field: empty.field, planned: [])
+            #expect(emptyOut?.ok == true && emptyOut?.via == "ax-value")
+            #expect(empty.value == "hi" && emptyOut?.observed["value"] == "hi")
+            #expect(empty.sets.count == 1 && empty.sets[0].0 == kAXValueAttribute && empty.sets[0].1 == "hi")
+        }
+    }
+
     @Test func didReplaceSameTextSelectionChecksExactCaretAndNormalization() {
         // Interior selection ("101", middle "0"): caret must land at 2, not 1 or 3.
         let mid = NSRange(location: 1, length: 1)
@@ -2505,6 +2620,8 @@ private final class AXSelectionFixture {
     var sets: [(String, String)] = []
     var onSet: ((AXSelectionFixture, String) -> Void)?
     var nilReadAfterSet = false
+    var focused = true
+    var setRangeSucceeds = true
     private var wrote = false
 
     init(_ value: String, range: NSRange?) {
@@ -2532,7 +2649,13 @@ private final class AXSelectionFixture {
                 }
                 return true
             },
-            readRange: { self.range }
+            readRange: { self.range },
+            setRange: { range in
+                guard self.setRangeSucceeds else { return false }
+                self.range = range
+                return true
+            },
+            isFocused: { self.focused }
         )
     }
 }
