@@ -100,6 +100,24 @@ private func step(_ id: String, _ line: String) -> Step {
     #expect(records.first?.steps.first?.error == "type_not_delivered")
 }
 
+@Test func historyStoreExplicitDirectoryIgnoresDisabledSwitch() throws {
+    let tempDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("freefall-history-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    // `--self-test` and shots turn the global switch off while tests run in
+    // parallel; an explicit directory still works and never resolves `url`.
+    let file = tempDir.appendingPathComponent("history.json")
+    #expect(HistoryStore.fileURL(in: tempDir, enabled: false) == file)
+    #expect(HistoryStore.fileURL(in: nil, enabled: false) == nil)
+
+    let record = TaskRecord(id: "r", run: "s/1", title: "Saved", state: "done",
+                            started: Date(timeIntervalSince1970: 0), mode: "background")
+    HistoryStore.save([record], session: "s", to: tempDir)
+    #expect(HistoryStore.load(from: tempDir).map(\.id) == ["r"])
+}
+
 @Test func taskHistoryRetainsOnlyNewestFinishedRunsWithoutDroppingPendingRuns() {
     let start = Date(timeIntervalSince1970: 1000)
     var tasks = (1...200).map { number in

@@ -1789,6 +1789,28 @@ import Testing
         #expect(!noise.ok && noise.error == "type_not_delivered")
     }
 
+    @Test func backgroundTypeVerificationRejectsDisjointEmptyAndTruncatedFuzzyMatches() {
+        // Unrelated text, partial pre-existing overlaps, or an emptied field must never
+        // pass as fuzzy insertions.
+        #expect(!Executor.didAXInsert("123", before: "", after: "999", requireCountIncrease: false))
+        #expect(!Executor.didAXInsertFuzzy("123", before: "", after: "999"))
+        #expect(!Executor.didAXInsertFuzzy("123", before: "12", after: "129"))
+        #expect(!Executor.didAXInsertVerbatim("hello", before: "hello world", after: "hello", requireCountIncrease: true))
+        #expect(!Executor.didAXInsert("Hi", before: "ab", after: "", requireCountIncrease: false))
+        #expect(!Executor.didAXInsertFuzzy("Hi", before: "ab", after: ""))
+        #expect(!Executor.didAXInsertFuzzy("a", before: "", after: "b"))
+
+        // A truncated delivery is not explained by an autocorrect edit.
+        let long = String(repeating: "a", count: 101)
+        let short = String(repeating: "a", count: 100)
+        #expect(!Executor.didAXInsertFuzzy(long, before: "", after: short))
+
+        // Legitimate autocorrect, capitalization and diacritics still pass.
+        #expect(Executor.didAXInsertFuzzy("teh cat", before: "Draft: ", after: "Draft: the cat"))
+        #expect(Executor.didAXInsertFuzzy("hello", before: "Draft: ", after: "Draft: Hello"))
+        #expect(Executor.didAXInsertFuzzy("cafe", before: "Draft: ", after: "Draft: caf\u{00E9}"))
+    }
+
     @Test func backgroundTypeVerificationScalesTimeoutWithTextLengthAndExitsOnFirstMatch() {
         #expect(Executor.backgroundTypeTimeout(forLength: 0) == 0.5)
         #expect(abs(Executor.backgroundTypeTimeout(forLength: 50) - 1.0) < 0.0001)
@@ -1859,6 +1881,29 @@ import Testing
         #expect(!noField.ok && noField.error == "type_unverified" && noField.via == "pid-events")
         #expect(noField.observed["pid"] == "42")
         #expect(poster.log.count == 2)
+    }
+
+    @Test func backgroundTypeFallbackReportsUnverifiedWhenPostWriteReadsAreAllNil() {
+        let poster = RecordingPoster()
+        let ex = Executor(mode: .background, poster: poster)
+        ex.isAccessibilityTrusted = { true }
+        ex.fallbackTypeTimeout = { _ in 0.02 }
+        ex.axTypeSleep = { _ in }
+
+        var reads = 0
+        let field = Executor.AXTextField(
+            readValue: {
+                reads += 1
+                return reads == 1 ? "Draft: " : nil
+            },
+            isSettable: { _ in false },
+            set: { _, _ in false }
+        )
+        let out = ex.backgroundTypeFallback("Hi", planned: [OSEvent(.unicode, text: "Hi")],
+                                            pid: 42, field: field)
+        #expect(!out.ok && out.error == "type_unverified" && out.via == "pid-events")
+        #expect(reads >= 2)
+        #expect(poster.log.count == 1 && poster.log[0].1 == .process(42))
     }
 
     @Test func backgroundTypeFallbackReportsUnverifiedWithoutAccessibilityPermission() {
@@ -2558,6 +2603,45 @@ import Testing
         #expect(fixture.range == NSRange(location: 4, length: 0))
     }
 
+    @Test func axTypeFailsClosedWhenWholeValueAppendCannotRestoreUnreadableCaret() {
+        let ex = Executor(mode: .background, poster: RecordingPoster())
+        ex.axTypeSettleTimeout = 0.02
+        ex.axTypeSleep = { _ in }
+
+        func run(setRangeWorks: Bool) -> (ExecOutcome?, String, NSRange?, Int) {
+            var value = "ab"
+            var range: NSRange? = NSRange(location: 2, length: 0)
+            var setRangeCalls = 0
+            let field = Executor.AXTextField(
+                readValue: { value },
+                isSettable: { $0 == kAXValueAttribute },
+                set: { _, text in value = text; range = nil; return true },
+                readRange: { range },
+                setRange: { next in
+                    setRangeCalls += 1
+                    guard setRangeWorks else { return false }
+                    range = next
+                    return true
+                }
+            )
+            let out = ex.axType("X", field: field, planned: [])
+            return (out, value, range, setRangeCalls)
+        }
+
+        // An unreadable post-write range still triggers caret restoration.
+        let restored = run(setRangeWorks: true)
+        #expect(restored.0?.ok == true && restored.0?.via == "ax-value")
+        #expect(restored.1 == "abX" && restored.2 == NSRange(location: 3, length: 0))
+        #expect(restored.3 == 1)
+
+        // If restoration cannot be verified, fail closed instead of returning ok.
+        let failed = run(setRangeWorks: false)
+        #expect(failed.0?.ok == false && failed.0?.error == "type_unverified" && failed.0?.via == "ax-value")
+        #expect(failed.0?.observed["value"] == "abX")
+        #expect(failed.1 == "abX" && failed.2 == nil)
+        #expect(failed.3 == 1)
+    }
+
     @Test func axTypeRejectsCaretSplittingGraphemeAfterSplice() {
         let ex = Executor(mode: .background, poster: RecordingPoster())
         ex.axTypeSettleTimeout = 0.02
@@ -2629,6 +2713,41 @@ import Testing
         #expect(failed.value == "ab" && failed.range == NSRange(location: 1, length: 0))
         #expect(failed.focusCalls == 1 && failed.refocuses == 0)
         #expect(failed.sets.isEmpty)
+    }
+
+    @Test func typeElementInteriorCaretInsertsAtCaretWithAppWiredField() {
+        let ex = Executor(mode: .background, poster: RecordingPoster())
+        ex.axTypeSettleTimeout = 0.02
+        ex.axTypeSleep = { _ in }
+
+        // `type #N` wraps the focused element with the app
+        // (`AXTextField(node, app: app)`) so `isFocused` reflects AX focus;
+        // interior-caret typing then verifies instead of failing stale_target.
+        var value = "ab"
+        var range: NSRange? = NSRange(location: 1, length: 0)
+        let field = Executor.AXTextField(
+            readValue: { value },
+            isSettable: { $0 == kAXValueAttribute },
+            set: { _, text in value = text; return true },
+            readRange: { range },
+            setRange: { range = $0; return true },
+            isFocused: { true }
+        )
+        let node = AXNode.application(pid: 1)
+        let out = ex.elementAXInsert("X", node: node, app: node, isText: true, focusedNode: true,
+                                     field: field,
+                                     fieldFocus: { Issue.record("app field focus should not be used"); return .blocked },
+                                     appType: { Issue.record("app type path should not be used"); return nil })
+        #expect(out?.ok == true && out?.via == "ax-value")
+        #expect(value == "aXb" && range == NSRange(location: 2, length: 0))
+    }
+
+    @Test func axTextFieldUsesFocusedElementComparison() {
+        let node = AXNode(AXUIElementCreateApplication(90_101))
+        let other = AXNode(AXUIElementCreateApplication(90_102))
+        #expect(Executor.AXTextField(node, focusedElement: { node }).isFocused())
+        #expect(!Executor.AXTextField(node, focusedElement: { other }).isFocused())
+        #expect(!Executor.AXTextField(node, focusedElement: { nil }).isFocused())
     }
 
     @Test func didReplaceSameTextSelectionChecksExactCaretAndNormalization() {

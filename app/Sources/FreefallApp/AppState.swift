@@ -1907,14 +1907,20 @@ enum HistoryStore {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir.appendingPathComponent("history.json")
     }
+    /// An explicit directory (tests, `--self-test`) is independent of the
+    /// global switch and never resolves `url`, which would create the user's
+    /// Application Support folder as a side effect.
+    static func fileURL(in directory: URL?, enabled: Bool? = nil) -> URL? {
+        if let directory { return directory.appendingPathComponent("history.json") }
+        guard enabled ?? HistoryStore.enabled else { return nil }
+        return url
+    }
     static func load(from directory: URL? = nil) -> [TaskRecord] {
-        let file = directory?.appendingPathComponent("history.json") ?? url
-        guard enabled, let d = try? Data(contentsOf: file) else { return [] }
+        guard let file = fileURL(in: directory), let d = try? Data(contentsOf: file) else { return [] }
         return (try? JSONDecoder().decode([TaskRecord].self, from: d)) ?? []
     }
     static func save(_ t: [TaskRecord], session: String?, to directory: URL? = nil) {
-        guard enabled else { return }
-        let file = directory?.appendingPathComponent("history.json") ?? url
+        guard let file = fileURL(in: directory) else { return }
         if let d = encoded(t, session: session) { try? d.write(to: file, options: .atomic) }
     }
     /// The file's bytes: the kept records, each typed value only as its length.

@@ -889,9 +889,12 @@ public final class Executor {
         let requireCountIncrease = (beforeRange?.length ?? 0) == 0
         let replacingSameText = Self.isSameTextSelection(text, before: before, beforeRange: beforeRange)
         var fuzzyCandidate: String?
+        var sawReadableValue = false
         guard let after = waitForAXValue(field, timeout: timeout, matching: { value in
+            sawReadableValue = true
             if Self.didAXInsertVerbatim(text, before: before, after: value,
-                                        requireCountIncrease: requireCountIncrease) {
+                                        requireCountIncrease: requireCountIncrease,
+                                        allowWholeFieldReplacement: beforeRange == nil) {
                 return true
             }
             if replacingSameText,
@@ -907,7 +910,11 @@ public final class Executor {
             fuzzyCandidate = value
             return stable
         }) else {
-            return ExecOutcome(ok: false, error: "type_not_delivered", via: via, postedAt: t,
+            // With readable post-write values, an unchanged/mismatched field
+            // proves the keys were not delivered. If every post-write read
+            // failed, delivery could not be checked at all.
+            let error = sawReadableValue ? "type_not_delivered" : "type_unverified"
+            return ExecOutcome(ok: false, error: error, via: via, postedAt: t,
                                observed: observed, planned: planned, cursor: cursor)
         }
         observed["value"] = String(after.prefix(200))
@@ -1147,6 +1154,10 @@ public final class Executor {
         var focus: () -> Bool = { false }
 
         init(_ node: AXNode, app: AXNode? = nil) {
+            self.init(node, focusedElement: { app?.focused })
+        }
+
+        init(_ node: AXNode, focusedElement: @escaping () -> AXNode?) {
             isSecure = node.isSecure
             readValue = { node.value }
             isSettable = { node.isSettable($0) }
@@ -1164,7 +1175,7 @@ public final class Executor {
                 return node.set(kAXSelectedTextRangeAttribute, value)
             }
             isFocused = {
-                guard let app, let focused = app.focused else { return false }
+                guard let focused = focusedElement() else { return false }
                 return CFEqual(focused.element, node.element)
             }
             focus = { node.set(kAXFocusedAttribute, kCFBooleanTrue) }
@@ -1277,13 +1288,16 @@ public final class Executor {
     /// reporting `"\n"` when empty and `text + "\n"` after insert, or NBSP
     /// spaces). When `requireCountIncrease` is set, an existing occurrence of
     /// `text` must appear more often unless the whole field became `text`.
-    static func didAXInsertVerbatim(_ text: String, before: String, after: String, requireCountIncrease: Bool) -> Bool {
+    static func didAXInsertVerbatim(_ text: String, before: String, after: String, requireCountIncrease: Bool,
+                                    allowWholeFieldReplacement: Bool = false) -> Bool {
         let normText = normalizeAXText(text)
         guard !normText.isEmpty else { return false }
         let normBefore = normalizeAXText(before)
         let normAfter = normalizeAXText(after)
         guard normAfter != normBefore, normAfter.contains(normText) else { return false }
-        if requireCountIncrease && normBefore.contains(normText) && normAfter != normText {
+        if requireCountIncrease && normBefore.contains(normText)
+            && !(allowWholeFieldReplacement && normAfter == normText)
+        {
             return occurrenceCount(of: normText, in: normAfter) > occurrenceCount(of: normText, in: normBefore)
         }
         return true
@@ -1311,30 +1325,106 @@ public final class Executor {
     }
 
     /// True when `after` looks like an autocorrect / typographic substitution
-    /// or a selected-text replacement of `text`. Tolerance is capped so a long
-    /// truncated delivery is never accepted as a fuzzy match.
+    /// or a selected-text replacement of `text`. Beyond the length change, the
+    /// actually changed portion must still share most of the typed characters
+    /// within a small edit distance, so unrelated values or truncated repeats
+    /// are never accepted as fuzzy matches.
     static func didAXInsertFuzzy(_ text: String, before: String, after: String) -> Bool {
         let normText = normalizeAXText(text)
         guard !normText.isEmpty else { return false }
         let normBefore = normalizeAXText(before)
         let normAfter = normalizeAXText(after)
-        guard normAfter != normBefore, !normAfter.contains(normText) else { return false }
-        let delta = normAfter.count - normBefore.count
-        let tolerance = min(12, max(2, normText.count / 4))
-        // Autocorrect / typographic substitution: the field changed by about
-        // the typed text's length.
-        if delta > 0, abs(delta - normText.count) <= tolerance { return true }
-        // Replacement of near-equal length (e.g. selected text autocorrected in place).
-        if normText.count >= 2, abs(delta) <= tolerance, abs(normAfter.count - normText.count) <= tolerance {
-            return true
+        guard !normAfter.isEmpty, normAfter != normBefore, !normAfter.contains(normText) else { return false }
+
+        let foldedText = fuzzyNormalize(normText)
+        let foldedBefore = fuzzyNormalize(normBefore)
+        let foldedAfter = fuzzyNormalize(normAfter)
+        guard !foldedText.isEmpty, !foldedAfter.isEmpty, foldedAfter != foldedBefore else { return false }
+
+        let beforeChars = Array(foldedBefore)
+        let afterChars = Array(foldedAfter)
+        var prefix = 0
+        while prefix < beforeChars.count, prefix < afterChars.count,
+              beforeChars[prefix] == afterChars[prefix] {
+            prefix += 1
         }
-        return false
+        var suffix = 0
+        while suffix < beforeChars.count - prefix, suffix < afterChars.count - prefix,
+              beforeChars[beforeChars.count - 1 - suffix] == afterChars[afterChars.count - 1 - suffix] {
+            suffix += 1
+        }
+        let changedChars = afterChars[prefix..<(afterChars.count - suffix)]
+        guard !changedChars.isEmpty else { return false }
+
+        let changed = String(changedChars)
+        if fuzzyContentMatches(text: String(foldedText), candidate: changed) { return true }
+        // Only compare the whole field when `before` itself was partially or
+        // fully overwritten (e.g. replacing `"teh"` with `"the"` where `"t"`
+        // sits in the common prefix); pure appends must match `changed` alone.
+        return prefix + suffix < beforeChars.count
+            && fuzzyContentMatches(text: String(foldedText), candidate: String(afterChars))
+    }
+
+    /// Case- and diacritic-insensitive comparison form for fuzzy AX readback.
+    static func fuzzyNormalize(_ s: String) -> String {
+        normalizeAXText(s).folding(options: [.caseInsensitive, .diacriticInsensitive],
+                                   locale: Locale(identifier: "en_US_POSIX"))
+    }
+
+    /// Whether `candidate` is close enough to `text` to be an autocorrect or
+    /// typographic edit of it: bounded optimal-string-alignment distance,
+    /// substantial character overlap, and no pure prefix truncation.
+    static func fuzzyContentMatches(text: String, candidate: String) -> Bool {
+        guard !text.isEmpty, !candidate.isEmpty else { return false }
+        if candidate == text { return true }
+        if candidate.count != text.count,
+           candidate.hasPrefix(text) || text.hasPrefix(candidate) { return false }
+        let maxEdits = min(3, max(1, text.count / 4))
+        guard abs(text.count - candidate.count) <= maxEdits else { return false }
+        guard optimalStringAlignmentDistance(text, candidate) <= maxEdits else { return false }
+        let longer = max(text.count, candidate.count)
+        var counts: [Character: Int] = [:]
+        for ch in text { counts[ch, default: 0] += 1 }
+        var shared = 0
+        for ch in candidate {
+            if let n = counts[ch], n > 0 {
+                counts[ch] = n - 1
+                shared += 1
+            }
+        }
+        return Double(shared) / Double(longer) >= 0.5
+    }
+
+    /// Edit distance with adjacent transpositions counted as one edit.
+    static func optimalStringAlignmentDistance(_ a: String, _ b: String) -> Int {
+        let left = Array(a), right = Array(b)
+        let n = left.count, m = right.count
+        if n == 0 { return m }
+        if m == 0 { return n }
+        var prev2 = [Int](repeating: 0, count: m + 1)
+        var prev = Array(0...m)
+        var curr = [Int](repeating: 0, count: m + 1)
+        for i in 1...n {
+            curr[0] = i
+            for j in 1...m {
+                let cost = left[i - 1] == right[j - 1] ? 0 : 1
+                var value = min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost)
+                if i > 1, j > 1, left[i - 1] == right[j - 2], left[i - 2] == right[j - 1] {
+                    value = min(value, prev2[j - 2] + 1)
+                }
+                curr[j] = value
+            }
+            prev2 = prev
+            swap(&prev, &curr)
+        }
+        return prev[m]
     }
 
     /// True when `after` reflects inserting `text` into `before`, allowing
     /// editor normalization and autocorrect-shaped fuzzy matches.
     static func didAXInsert(_ text: String, before: String, after: String, requireCountIncrease: Bool) -> Bool {
-        didAXInsertVerbatim(text, before: before, after: after, requireCountIncrease: requireCountIncrease)
+        didAXInsertVerbatim(text, before: before, after: after, requireCountIncrease: requireCountIncrease,
+                            allowWholeFieldReplacement: true)
             || didAXInsertFuzzy(text, before: before, after: after)
     }
 
@@ -1517,7 +1607,7 @@ public final class Executor {
                     var obs = field.summary()
                     obs["value"] = String(after.prefix(200))
                     let endCaret = NSRange(location: after.utf16.count, length: 0)
-                    if beforeRange != nil, let afterRange = field.readRange(), afterRange != endCaret {
+                    if beforeRange != nil, field.readRange() != endCaret {
                         guard field.setRange(endCaret),
                               waitForAXValue(field, matching: {
                                   $0.utf16.elementsEqual(after.utf16) && field.readRange() == endCaret
@@ -1866,13 +1956,10 @@ public final class Executor {
             }
             var out = typeIntoElement(text, pid: pid, mapping: mapping, focus: focus, axOnly: axOnly,
                                       axInsert: {
-                                          // The field took AX focus: insert into it first. What the
-                                          // app reports focused (a combo box's inner field) only
-                                          // while that sits with the field, never a dialog's own field.
-                                          if focusedNode, node.isText,
-                                             let inserted = self.axType(text, field: AXTextField(node), planned: []) { return inserted }
-                                          guard AXSearch.fieldFocus(node, app: app) == .inField else { return nil }
-                                          return self.axType(text, app: app, planned: [])
+                                          self.elementAXInsert(text, node: node, app: app, isText: node.isText,
+                                                               focusedNode: focusedNode,
+                                                               fieldFocus: { AXSearch.fieldFocus(node, app: app) },
+                                                               appType: { self.axType(text, app: app, planned: []) })
                                       },
                                       clickCenter: { atCenter(.click(x: 0, y: 0, button: .left, count: 1)) },
                                       fieldFocus: { AXSearch.fieldFocus(node, app: app) })
@@ -1978,6 +2065,24 @@ public final class Executor {
     static let focusLeftFieldRefusal = ExecOutcome(
         ok: false, error: "stale_target", via: "none",
         observed: ["detail": "focus is in a sheet, dialog or menu outside the field; nothing was typed"])
+
+    /// The AX insert step of `type #N`: when the element took AX focus and is
+    /// a text field, insert into it first. Wrapping it with the app
+    /// (`AXTextField(node, app: app)`) keeps `isFocused` in step with AX focus,
+    /// which interior-caret verification requires. What the app reports
+    /// focused (a combo box's inner field) is used only while that sits with
+    /// the field, never a dialog's own field. `field` is replaceable in tests.
+    func elementAXInsert(_ text: String, node: AXNode, app: AXNode, isText: Bool, focusedNode: Bool,
+                         field: AXTextField? = nil,
+                         fieldFocus: () -> FocusGuard<AXContainer>.FieldFocus,
+                         appType: () -> ExecOutcome?) -> ExecOutcome? {
+        if focusedNode, isText {
+            let target = field ?? AXTextField(node, app: app)
+            if let inserted = axType(text, field: target, planned: []) { return inserted }
+        }
+        guard fieldFocus() == .inField else { return nil }
+        return appType()
+    }
 
     /// Key events go to whatever has focus. `fieldFocus` says where that is
     /// (`FocusGuard.fieldFocus`). In a sheet, dialog or menu outside the
