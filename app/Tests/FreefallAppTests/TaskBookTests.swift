@@ -73,8 +73,17 @@ private func step(_ id: String, _ line: String) -> Step {
     #expect(old.error == nil && old.ok)
 }
 
-@Test func commandDoneKeepsTheFailureReason() {
-    let state = AppState()
+@Test func commandDoneKeepsTheFailureReason() throws {
+    let tempDir = FileManager.default.temporaryDirectory
+        .appendingPathComponent("freefall-history-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+    let suite = "ai.freefall.app.taskbook-tests-\(UUID().uuidString)"
+    let store = try #require(UserDefaults(suiteName: suite))
+    defer { store.removePersistentDomain(forName: suite) }
+    store.set("OpenAI", forKey: "provider")
+    store.set("gpt-6-luna", forKey: "model")
+    let state = AppState(store: store, memory: MemoryStore(directory: tempDir), historyDirectory: tempDir)
     state.tasks = []
     state.brainSession = "s_test"
     TaskBook.update(TaskUpdated(taskID: "1", state: "active", title: "Type"),
@@ -84,6 +93,11 @@ private func step(_ id: String, _ line: String) -> Step {
     let step = state.tasks.first?.steps.first
     #expect(step?.status == .failed && step?.ok == false)
     #expect(step?.error == "type_not_delivered")
+
+    state.taskUpdated(TaskUpdated(taskID: "1", state: "done", title: "Type"))
+    let saved = try Data(contentsOf: tempDir.appendingPathComponent("history.json"))
+    let records = try JSONDecoder().decode([TaskRecord].self, from: saved)
+    #expect(records.first?.steps.first?.error == "type_not_delivered")
 }
 
 @Test func taskHistoryRetainsOnlyNewestFinishedRunsWithoutDroppingPendingRuns() {

@@ -490,16 +490,19 @@ final class AppState: ObservableObject {
     var brainSession: String?
     /// Set once in init: see `saveHistory`.
     var persistsHistory = true
+    private let historyDirectory: URL?
 
     /// `store`: where settings persist (default: `AppState.store`, read once here).
+    /// `historyDirectory`: where history.json is read and written; nil: the user's own store.
     init(store: UserDefaults = AppState.store, memory: MemoryStore = MemoryStore(),
          loginItem: LaunchAtLogin = LaunchAtLogin(), microphones: AudioInputListing = CoreAudioInputs(),
-         mic: any MicrophoneStreaming = MicStreamer()) {
+         mic: any MicrophoneStreaming = MicStreamer(), historyDirectory: URL? = nil) {
         self.defaults = store
         self.memory = memory
         self.loginItem = loginItem
         self.microphones = microphones
         self.mic = mic
+        self.historyDirectory = historyDirectory
         let d = store
         // Not ⌃Space on a Mac where macOS switches the input source on it: the
         // default, and a saved ⌃Space once (the popover says so). Sample and
@@ -572,10 +575,11 @@ final class AppState: ObservableObject {
         voiceName = d.string(forKey: "voiceName") ?? ""
         voiceRate = d.object(forKey: "voiceRate") as? Double ?? 0.5
         pointerTolerance = PointerTolerance(rawValue: d.string(forKey: "pointerTolerance") ?? "") ?? .standard
-        // Only the app's own store reads and writes the task history file: a
-        // test's AppState never touches the user's history (public #1445).
-        persistsHistory = store === AppState.store
-        tasks = persistsHistory ? HistoryStore.load() : []
+        // Only the app's own store, or a test's own history folder, reads and
+        // writes the task history file: an AppState never touches the user's
+        // history unless it is the app's own (public #1445).
+        persistsHistory = historyDirectory != nil || store === AppState.store
+        tasks = persistsHistory ? HistoryStore.load(from: historyDirectory) : []
         // Before the set existed a plain flag was stored. An old `true`
         // counts as accepted for the current recipients (Live off): turning
         // Live on, or a new company, asks again.
@@ -834,7 +838,7 @@ final class AppState: ObservableObject {
 
     /// Writes the task history file, for the app's own store only (`persistsHistory`).
     private func saveHistory() {
-        if persistsHistory { HistoryStore.save(tasks, session: brainSession) }
+        if persistsHistory { HistoryStore.save(tasks, session: brainSession, to: historyDirectory) }
     }
 
     /// Tasks belong to one brain session and cannot resume on a new
@@ -1903,13 +1907,15 @@ enum HistoryStore {
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir.appendingPathComponent("history.json")
     }
-    static func load() -> [TaskRecord] {
-        guard enabled, let d = try? Data(contentsOf: url) else { return [] }
+    static func load(from directory: URL? = nil) -> [TaskRecord] {
+        let file = directory?.appendingPathComponent("history.json") ?? url
+        guard enabled, let d = try? Data(contentsOf: file) else { return [] }
         return (try? JSONDecoder().decode([TaskRecord].self, from: d)) ?? []
     }
-    static func save(_ t: [TaskRecord], session: String?) {
+    static func save(_ t: [TaskRecord], session: String?, to directory: URL? = nil) {
         guard enabled else { return }
-        if let d = encoded(t, session: session) { try? d.write(to: url, options: .atomic) }
+        let file = directory?.appendingPathComponent("history.json") ?? url
+        if let d = encoded(t, session: session) { try? d.write(to: file, options: .atomic) }
     }
     /// The file's bytes: the kept records, each typed value only as its length.
     static func encoded(_ t: [TaskRecord], session: String?) -> Data? {
