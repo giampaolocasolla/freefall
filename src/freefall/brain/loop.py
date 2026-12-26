@@ -953,6 +953,7 @@ class Brain:
         self._last_posted_client_t: float | None = None  # same, for _last_mutating_cmd only
         self._last_mutating_cmd: Command | None = None
         self._held_at_mutation: frozenset[str] = frozenset()  # keys held down when that command ran
+        self._no_change_blocks_early = False  # paging/scroll no-change refusal: no early done next turn
         self._changes_at_mutation: int | None = None  # the ring's change count before that command
         self._seq_at_mutation: int | None = None  # the ring's newest frame seq before that command
         self._watchers: list[asyncio.Task] = []  # app-response clocks, outlive their turn
@@ -4080,6 +4081,7 @@ class Brain:
         another agent acts, at most settle.SETTLE_EXTRA_S past it; when nothing
         is in progress it returns on the first changed frame, as before."""
         no_change = False
+        self._no_change_blocks_early = False
         if not self.cfg.dry_run and self._last_dispatch_t is not None:
             step = await self._act_or_wait().wait(
                 self._last_dispatch_t,
@@ -4111,6 +4113,7 @@ class Brain:
                     and cmd.args["keys"][0] in PAGING_KEYS
                 ):
                     no_change = True
+                    self._no_change_blocks_early = True
                     self.feedback.append(
                         f"No visible screen change after {cmd.as_written}. "
                         "The scrollable area may not have keyboard focus or may already be at the boundary; "
@@ -4118,6 +4121,7 @@ class Brain:
                     )
                 elif cmd.verb == "scroll":
                     no_change = True
+                    self._no_change_blocks_early = True
                     self.feedback.append(
                         f"No visible screen change after {cmd.as_written}. "
                         "The view may already be at the boundary or the pointer may not be over the scrollable area."
@@ -4650,6 +4654,8 @@ class Brain:
                 summary = self._done_summary
                 self.print("done refused: the turn typed the same text as the last one")
                 self._log("done_check", ok=False, reason="typed the same text again")
+                self._last_mutating_cmd = None
+                self._held_at_mutation = frozenset()
                 if self._after_repeat(changes0, result):
                     break
                 self.feedback.append(
@@ -4673,6 +4679,8 @@ class Brain:
                 if no_change:
                     # The done turn's own action changed nothing on screen
                     # (public #624): that is not done, whatever the summary says.
+                    if self._no_change_blocks_early:
+                        self._refused_turn = True  # let the planner act on the refusal before judging completion
                     self.print("done refused: the last action changed nothing on screen")
                     self._log("done_check", ok=False, reason="no visible change after the last action")
                     self.feedback.append(
